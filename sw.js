@@ -1,6 +1,6 @@
 // App shell: network first (so updates show up), cache fallback (so it works offline).
-// Podcast artwork: cache first. Everything else (directory API, episode audio) is left alone.
-const CACHE = "earshot-v1";
+// Podcast artwork: cache first. Everything else (Pocket Casts, podcast directory) is left alone.
+const CACHE = "earshot-v2";
 const SHELL = ["./", "./index.html", "./app.js", "./manifest.json", "./icon-192.png", "./icon-512.png",
   "https://unpkg.com/react@18/umd/react.production.min.js",
   "https://unpkg.com/react-dom@18/umd/react-dom.production.min.js",
@@ -17,7 +17,7 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET") return;
   const url = new URL(e.request.url);
-  if (url.hostname.endsWith("mzstatic.com")) {
+  if (url.hostname.endsWith("mzstatic.com") || url.hostname === "static.pocketcasts.com") {
     e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request).then((res) => {
       const copy = res.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); return res;
     })));

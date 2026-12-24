@@ -3,7 +3,6 @@ const { useState, useEffect, useMemo, useRef } = React;
 // ---------- storage ----------
 const SHOWS_KEY = "earshot:shows-v1";
 const EPS_KEY = "earshot:episodes-v1";
-const RECENT_KEY = "earshot:recent-v1";
 const SETTINGS_KEY = "earshot:settings-v1";
 const load = (k, fallback) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fallback; } catch (e) { return fallback; } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
@@ -22,7 +21,7 @@ const stripHtml = (s) => { if (!s) return ""; const d = document.createElement("
 
 const C = {
   bg: "#111A1F", card: "#1B272E", card2: "#24343D", text: "#EDF3F1", dim: "#8FA3AA",
-  accent: "#6FD3C1", accent2: "#F29E6D", heart: "#F27D8E", line: "#2D3F49",
+  accent: "#6FD3C1", accent2: "#F29E6D", heart: "#F27D8E", line: "#2D3F49", pc: "#E8453C",
 };
 
 const STATUS = { following: "Following", trying: "Want to try", dropped: "Dropped" };
@@ -47,6 +46,119 @@ async function fetchEpisodes(show, limit = 200) {
     title: r.trackName, date: r.releaseDate || null, duration: r.trackTimeMillis ? Math.round(r.trackTimeMillis / 1000) : null,
     audioUrl: r.episodeUrl || null, description: stripHtml(r.description || r.shortDescription || ""),
   })).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+}
+
+
+// ---------- Pocket Casts (unofficial API — the one its web player uses) ----------
+// Can break without notice. If Pocket Casts refuses requests from this site, a relay
+// (see RELAY.md) forwards them: <relay>/api/... -> api.pocketcasts.com, <relay>/podcast/... -> podcast-api.pocketcasts.com
+const PC_HOSTS = { api: "https://api.pocketcasts.com", podcast: "https://podcast-api.pocketcasts.com" };
+const RELAY_HELP = "https://github.com/meander7/earshot/blob/main/RELAY.md";
+const pcArt = (uuid) => (uuid ? `https://static.pocketcasts.com/discover/images/webp/480/${uuid}.webp` : null);
+const pcEpisodeLink = (uuid) => `https://pca.st/episode/${uuid}`;
+const pcShowLink = (show) => show.pcUuid ? `https://pca.st/podcast/${show.pcUuid}` : /^\d+$/.test(show.id) ? `https://pca.st/itunes/${show.id}` : null;
+const norm = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+async function pcCall(relay, host, path, body, token) {
+  const base = relay ? `${relay.replace(/\/+$/, "")}/${host}` : PC_HOSTS[host];
+  let res;
+  try {
+    res = await fetch(base + path, {
+      method: body ? "POST" : "GET",
+      headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) {
+    const err = new Error("Pocket Casts didn't let this site connect directly."); err.blocked = true; throw err;
+  }
+  if (res.status === 401 || res.status === 403) { const err = new Error("Pocket Casts rejected the sign-in."); err.auth = true; throw err; }
+  if (!res.ok) throw new Error(`Pocket Casts answered with an error (${res.status}).`);
+  return res.json();
+}
+
+async function pcLogin(relay, email, password) {
+  const r = await pcCall(relay, "api", "/user/login", { email, password, scope: "webplayer" });
+  const token = r.token || r.accessToken;
+  if (!token) throw new Error("Sign-in didn't return a token.");
+  return token;
+}
+
+async function pcFetchAll(relay, token) {
+  const call = (path, body) => pcCall(relay, "api", path, body, token);
+  const [subs, history, upNext, inProgress] = await Promise.all([
+    call("/user/podcast/list", { v: 1 }),
+    call("/user/history", {}),
+    call("/up_next/list", { version: 2, model: "webplayer", serverModified: 0, showPlayStatus: true }).catch(() => ({ episodes: [] })),
+    call("/user/in_progress", {}).catch(() => ({ episodes: [] })),
+  ]);
+  return { subs: subs.podcasts || [], history: history.episodes || [], upNext: upNext.episodes || [], inProgress: inProgress.episodes || [] };
+}
+
+async function pcShowEpisodes(relay, show) {
+  const r = await pcCall(relay, "podcast", `/podcast/full/${show.pcUuid}`);
+  return ((r.podcast && r.podcast.episodes) || []).map((e) => ({
+    id: "pc:" + e.uuid, pcUuid: e.uuid, showId: show.id, showTitle: show.title, artwork: show.artwork,
+    title: e.title, date: e.published || null, duration: e.duration || null, description: "",
+  })).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+}
+
+// Pure merge of a Pocket Casts snapshot into local data. Never deletes anything local.
+function mergeSync({ shows, episodes, first, subs, history, upNext, inProgress }) {
+  const shows2 = shows.map((s) => ({ ...s }));
+  const byPc = {};
+  shows2.forEach((s) => { if (s.pcUuid) byPc[s.pcUuid] = s; });
+  const subbed = new Set();
+  subs.forEach((p) => {
+    subbed.add(p.uuid);
+    let s = byPc[p.uuid] || shows2.find((x) => !x.pcUuid && norm(x.title) === norm(p.title));
+    if (s) {
+      s.pcUuid = p.uuid; s.status = "following"; s.pcSynced = true;
+      if (!s.artwork) s.artwork = pcArt(p.uuid);
+    } else {
+      s = { id: "pc:" + p.uuid, pcUuid: p.uuid, pcSynced: true, title: p.title, author: p.author || "", artwork: pcArt(p.uuid), feedUrl: "", genre: "", status: "following", addedAt: today(), notes: "" };
+      shows2.push(s);
+    }
+    byPc[p.uuid] = s;
+  });
+  // unsubscribed in Pocket Casts since the last sync
+  shows2.forEach((s) => { if (s.pcSynced && !subbed.has(s.pcUuid) && s.status === "following") { s.status = "dropped"; s.pcSynced = false; } });
+
+  const eps = { ...episodes };
+  const key = (show, title) => norm(show) + "|" + norm(title);
+  const byKey = {};
+  Object.values(eps).forEach((e) => { byKey[key(e.showTitle, e.title)] = e.id; });
+  const toMeta = (e) => {
+    const pu = e.podcastUuid || e.podcast;
+    const s = byPc[pu];
+    return {
+      id: "pc:" + e.uuid, pcUuid: e.uuid, showId: s ? s.id : pu ? "pc:" + pu : null,
+      showTitle: e.podcastTitle || (s && s.title) || "", artwork: (s && s.artwork) || pcArt(pu),
+      title: e.title, date: e.published || null, duration: e.duration || null, playedUpTo: e.playedUpTo || 0,
+    };
+  };
+
+  let added = 0;
+  history.forEach((e) => {
+    const m = toMeta(e);
+    const id = eps[m.id] ? m.id : byKey[key(m.showTitle, m.title)] || m.id;
+    const cur = eps[id];
+    const next = { ...m, ...(cur || {}), id, pcUuid: m.pcUuid, playedUpTo: m.playedUpTo, duration: (cur && cur.duration) || m.duration,
+      showId: (cur && cur.showId) || m.showId, artwork: (cur && cur.artwork) || m.artwork };
+    const played = e.playingStatus === 3 || e.isPlayed === true;
+    if (played && !(cur && cur.listenedAt) && !(cur && cur.unlistened)) {
+      // Pocket Casts doesn't say *when* you listened. After the first sync, new listens get the sync date
+      // (accurate if you open the app most days). On the very first sync, use the release date as a rough guess.
+      next.listenedAt = first ? (m.date || today()).slice(0, 10) : today();
+      next.approx = first;
+      added++;
+    }
+    if (e.starred) next.fav = true;
+    eps[id] = next;
+    byKey[key(m.showTitle, m.title)] = id;
+  });
+
+  const list = (arr) => arr.map((e) => { const m = toMeta(e); return { ...m, ...(eps[m.id] || {}), playedUpTo: m.playedUpTo || (eps[m.id] || {}).playedUpTo || 0 }; });
+  return { shows: shows2, episodes: eps, upNext: list(upNext), inProgress: list(inProgress), added };
 }
 
 // ---------- export / import ----------
@@ -121,7 +233,8 @@ function Empty({ icon, text, sub }) {
 
 function EpisodeRow({ ep, stored, onOpen, actions, sub }) {
   const s = stored || {};
-  const left = ep.duration && s.position ? ep.duration - s.position : null;
+  const done = s.playedUpTo || 0;
+  const left = ep.duration && done && !s.listenedAt ? ep.duration - done : null;
   return (
     <div style={{ background: C.card, borderRadius: 14, padding: 10, marginBottom: 8, display: "flex", gap: 12, alignItems: "center" }}>
       <div onClick={onOpen}><Art item={ep} size={48} radius={8} /></div>
@@ -133,7 +246,7 @@ function EpisodeRow({ ep, stored, onOpen, actions, sub }) {
           {s.listenedAt && <span style={{ color: C.accent }}> · ✓ listened</span>}
           {s.fav && <span style={{ color: C.heart }}> ♥</span>}
         </div>
-        {left && <div style={{ height: 3, background: C.card2, borderRadius: 2, marginTop: 5, overflow: "hidden" }}><div style={{ width: `${(s.position / ep.duration) * 100}%`, height: "100%", background: C.accent }} /></div>}
+        {left && <div style={{ height: 3, background: C.card2, borderRadius: 2, marginTop: 5, overflow: "hidden" }}><div style={{ width: `${(done / ep.duration) * 100}%`, height: "100%", background: C.accent }} /></div>}
       </div>
       {actions}
     </div>
@@ -141,44 +254,114 @@ function EpisodeRow({ ep, stored, onOpen, actions, sub }) {
 }
 
 // ---------- views ----------
-function UpNextView({ queue, fresh, episodes, playingId, paused, play, openEp, queueEp, dismiss, dismissAll, reorder }) {
-  const [showFresh, setShowFresh] = useState(true);
+// ---------- views ----------
+const ago = (ts) => { if (!ts) return "never"; const m = Math.round((Date.now() - ts) / 60000); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} hr ago` : `${Math.round(m / 1440)} days ago`; };
+const openBtn = (uuid) => (
+  <a href={pcEpisodeLink(uuid)} target="_blank" rel="noopener" onClick={(e) => e.stopPropagation()} aria-label="Open in Pocket Casts"
+    style={{ ...iconBtn(C.pc, "#fff"), textDecoration: "none", fontSize: 14 }}>▶</a>
+);
+
+function SyncLine({ pc, syncing, onSync, syncError, onOpenPc }) {
+  if (!pc.token) return null;
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: syncError ? C.accent2 : C.dim, marginBottom: 10 }}>
+      <span onClick={syncError ? onOpenPc : undefined}>{syncing ? "Syncing with Pocket Casts…" : syncError ? `Sync failed — tap for details` : `Synced with Pocket Casts ${ago(pc.lastSync)}`}</span>
+      <button onClick={onSync} disabled={syncing} style={{ ...ghost, padding: "2px 6px", fontSize: 13, color: C.accent, opacity: syncing ? 0.4 : 1 }}>↻ Sync</button>
+    </div>
+  );
+}
+
+function UpNextView({ pc, lists, episodes, openEp, onOpenPc, syncLine }) {
+  if (!pc.token) return (
+    <div style={{ textAlign: "center", padding: "50px 20px", color: C.dim }}>
+      <div style={{ fontSize: 44, marginBottom: 10 }}>🎧</div>
+      <div style={{ fontSize: 17, color: C.text, fontWeight: 600 }}>Connect Pocket Casts</div>
+      <div style={{ fontSize: 14, margin: "6px 0 18px", lineHeight: 1.4 }}>Your Up Next, in-progress episodes and listening history will show up here automatically.</div>
+      <button onClick={onOpenPc} style={btn(C.pc, "#fff")}>Connect</button>
+      <div style={{ fontSize: 13, marginTop: 18 }}>Or skip it and log listens by hand with ＋.</div>
+    </div>
+  );
+  const row = (ep, showProgress) => (
+    <EpisodeRow key={ep.id} ep={ep} stored={{ ...ep, ...(episodes[ep.id] || {}), playedUpTo: showProgress ? ep.playedUpTo : 0 }} onOpen={() => openEp(ep)} actions={openBtn(ep.pcUuid)} />
+  );
+  const inProg = lists.inProgress || [], up = (lists.upNext || []).filter((e) => !inProg.some((p) => p.id === e.id));
   return (
     <>
-      {fresh.length > 0 && (
-        <div style={{ marginBottom: 18 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <button onClick={() => setShowFresh(!showFresh)} style={{ ...ghost, padding: 0, color: C.text, fontWeight: 700, fontSize: 16 }}>
-              New from your shows <span style={{ color: C.accent2 }}>· {fresh.length}</span> {showFresh ? "▾" : "▸"}
-            </button>
-            {showFresh && <button onClick={dismissAll} style={{ ...ghost, fontSize: 13 }}>Clear all</button>}
+      {syncLine}
+      {inProg.length > 0 && <>
+        <div style={{ fontWeight: 700, fontSize: 16, margin: "4px 0 8px" }}>In progress</div>
+        {inProg.map((e) => row(e, true))}
+      </>}
+      {up.length > 0 && <>
+        <div style={{ fontWeight: 700, fontSize: 16, margin: "14px 0 8px" }}>Up Next in Pocket Casts</div>
+        {up.map((e) => row(e, false))}
+      </>}
+      {!inProg.length && !up.length && <Empty icon="🎧" text="Nothing queued in Pocket Casts" sub="Add episodes to Up Next in Pocket Casts and they'll appear here after a sync." />}
+    </>
+  );
+}
+
+function PcSheet({ pc, relay, onClose, onConnect, onDisconnect, onSync, onRelay, syncing, syncError }) {
+  const [email, setEmail] = useState(pc.email || "");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const [blocked, setBlocked] = useState(false);
+  const [r, setR] = useState(relay || "");
+  const [showRelay, setShowRelay] = useState(!!relay);
+  const shownErr = err || (syncError && syncError.message);
+  const isBlocked = blocked || (syncError && syncError.blocked);
+
+  const connect = async () => {
+    setBusy(true); setErr(null); setBlocked(false);
+    onRelay(r.trim());
+    try { await onConnect(email.trim(), password, r.trim()); setPassword(""); onClose(); }
+    catch (e) { setErr(e.auth ? "That email and password didn't work. (Signed in with Google or Apple? Set a password in Pocket Casts first: Profile → Account.)" : e.message); setBlocked(!!e.blocked); if (e.blocked) setShowRelay(true); }
+    setBusy(false);
+  };
+
+  return (
+    <Sheet onClose={onClose} title="Pocket Casts">
+      {pc.token ? (
+        <>
+          <div style={{ fontSize: 15 }}>Connected as <b>{pc.email}</b></div>
+          <div style={{ fontSize: 13, color: C.dim, marginTop: 4 }}>Last synced {ago(pc.lastSync)}. Syncs automatically when you open the app.</div>
+          <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+            <button style={btn(C.pc, "#fff")} disabled={syncing} onClick={onSync}>{syncing ? "Syncing…" : "Sync now"}</button>
+            <button style={{ ...ghost, color: C.accent2 }} onClick={() => { if (confirm("Disconnect Pocket Casts? Everything already synced stays.")) onDisconnect(); }}>Disconnect</button>
           </div>
-          {showFresh && fresh.map((ep) => (
-            <EpisodeRow key={ep.id} ep={ep} stored={episodes[ep.id]} onOpen={() => openEp(ep)} actions={
-              <div style={{ display: "flex", gap: 6 }}>
-                <button onClick={() => queueEp(ep)} style={iconBtn(C.card2, C.accent)} aria-label="Add to Up Next">＋</button>
-                <button onClick={() => dismiss(ep)} style={iconBtn(C.card2, C.dim)} aria-label="Dismiss">✕</button>
-              </div>} />
-          ))}
+        </>
+      ) : (
+        <>
+          <div style={{ fontSize: 14, color: C.dim, lineHeight: 1.45 }}>
+            Your password is sent to Pocket Casts once to get a sign-in token. Only the token is kept, on this phone.
+          </div>
+          <span style={label}>Email</span>
+          <input style={input} type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} />
+          <span style={label}>Password</span>
+          <input style={input} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} onKeyDown={(e) => e.key === "Enter" && connect()} />
+          <button style={{ ...btn(C.pc, "#fff"), marginTop: 16, opacity: email && password && !busy ? 1 : 0.5 }} disabled={!email || !password || busy} onClick={connect}>{busy ? "Connecting…" : "Connect"}</button>
+        </>
+      )}
+
+      {shownErr && (
+        <div style={{ background: "rgba(242,158,109,.12)", color: C.accent2, borderRadius: 12, padding: 12, marginTop: 14, fontSize: 14, lineHeight: 1.45 }}>
+          {shownErr}
+          {isBlocked && <> Set up the free relay (about 2 minutes) and paste its address below. <a href={RELAY_HELP} target="_blank" rel="noopener" style={{ color: C.accent }}>Step-by-step instructions</a></>}
         </div>
       )}
-      {fresh.length > 0 && queue.length > 0 && <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 8 }}>Queue</div>}
-      {!queue.length && !fresh.length && <Empty icon="🎧" text="Nothing queued" sub="Follow a show with + and add episodes to Up Next." />}
-      {!queue.length && fresh.length > 0 && <div style={{ color: C.dim, fontSize: 14, padding: "8px 2px" }}>Your queue is empty. Tap ＋ on a new episode to line it up.</div>}
-      {queue.map((ep, i) => {
-        const isPlaying = playingId === ep.id && !paused;
-        return (
-          <EpisodeRow key={ep.id} ep={ep} stored={ep} onOpen={() => openEp(ep)} actions={
-            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-              <div style={{ display: "flex", flexDirection: "column" }}>
-                <button disabled={i === 0} onClick={() => reorder(ep.id, -1)} style={{ ...ghost, padding: "1px 6px", fontSize: 11, opacity: i === 0 ? 0.3 : 1 }} aria-label="Move up">▲</button>
-                <button disabled={i === queue.length - 1} onClick={() => reorder(ep.id, 1)} style={{ ...ghost, padding: "1px 6px", fontSize: 11, opacity: i === queue.length - 1 ? 0.3 : 1 }} aria-label="Move down">▼</button>
-              </div>
-              {ep.audioUrl && <button onClick={() => play(ep)} style={iconBtn(C.accent, "#0d1a17")} aria-label={isPlaying ? "Pause" : "Play"}>{isPlaying ? "❚❚" : "▶"}</button>}
-            </div>} />
-        );
-      })}
-    </>
+
+      <div style={{ marginTop: 18 }}>
+        <button style={{ ...ghost, padding: 0 }} onClick={() => setShowRelay(!showRelay)}>{showRelay ? "▾" : "▸"} Relay (advanced)</button>
+        {showRelay && <>
+          <div style={{ fontSize: 13, color: C.dim, margin: "6px 0", lineHeight: 1.4 }}>Only needed if Pocket Casts blocks direct connections. <a href={RELAY_HELP} target="_blank" rel="noopener" style={{ color: C.accent }}>How to set one up</a></div>
+          <input style={input} placeholder="https://earshot-relay.yourname.workers.dev" value={r} onChange={(e) => setR(e.target.value)} onBlur={() => onRelay(r.trim())} />
+        </>}
+      </div>
+      <div style={{ fontSize: 12, color: C.dim, marginTop: 18, lineHeight: 1.45 }}>
+        This uses Pocket Casts' unofficial web-player connection, so it can stop working if they change it. Your synced history is kept either way.
+      </div>
+    </Sheet>
   );
 }
 
@@ -187,7 +370,7 @@ function ShowsView({ shows, newCount, openShow }) {
   const counts = { following: 0, trying: 0, dropped: 0 };
   shows.forEach((s) => counts[s.status]++);
   const list = shows.filter((s) => s.status === filter).sort((a, b) => (newCount[b.id] || 0) - (newCount[a.id] || 0) || a.title.localeCompare(b.title));
-  if (!shows.length) return <Empty icon="📻" text="No shows yet" sub="Tap + to find a podcast, or import your subscriptions from the Year tab." />;
+  if (!shows.length) return <Empty icon="📻" text="No shows yet" sub="Connect Pocket Casts on the Up Next tab and your subscriptions show up here. Tap + to save shows to try." />;
   return (
     <>
       <div style={{ display: "flex", gap: 6, marginBottom: 14, overflowX: "auto" }}>
@@ -221,7 +404,7 @@ function ArtFill({ item }) {
 
 function ListenedView({ eps, openEp }) {
   const [favOnly, setFavOnly] = useState(false);
-  if (!eps.length) return <Empty icon="✓" text="Nothing listened yet" sub="Episodes you finish (or mark listened) land here." />;
+  if (!eps.length) return <Empty icon="✓" text="Nothing listened yet" sub="Episodes you finish in Pocket Casts land here after a sync. You can also log listens with +." />;
   const list = favOnly ? eps.filter((e) => e.fav) : eps;
   const groups = {};
   list.forEach((e) => { const k = (e.listenedAt || "").slice(0, 7) || "Undated"; (groups[k] = groups[k] || []).push(e); });
@@ -238,7 +421,7 @@ function ListenedView({ eps, openEp }) {
               <div style={{ fontWeight: 700, fontSize: 17 }}>{k === "Undated" ? k : `${MONTHS_LONG[+k.slice(5) - 1]} ${k.slice(0, 4)}`}</div>
               <div style={{ fontSize: 13, color: C.dim }}>{groups[k].length} ep{groups[k].length === 1 ? "" : "s"}{mins ? ` · ${fmtDur(mins)}` : ""}</div>
             </div>
-            {groups[k].map((e) => <EpisodeRow key={e.id} ep={e} stored={{ fav: e.fav }} onOpen={() => openEp(e)} sub={[fmtDate(e.listenedAt), fmtDur(e.duration)].filter(Boolean).join(" · ")} />)}
+            {groups[k].map((e) => <EpisodeRow key={e.id} ep={e} stored={{ fav: e.fav }} onOpen={() => openEp(e)} sub={[(e.approx ? "≈ " : "") + fmtDate(e.listenedAt), fmtDur(e.duration)].filter(Boolean).join(" · ")} />)}
           </div>
         );
       })}
@@ -246,7 +429,7 @@ function ListenedView({ eps, openEp }) {
   );
 }
 
-function StatsView({ shows, episodes, settings, setSettings, onImportOPML, onRestore, importing }) {
+function StatsView({ shows, episodes, settings, setSettings, onImportOPML, onRestore, importing, pc, onOpenPc }) {
   const year = new Date().getFullYear();
   const [y, setY] = useState(year);
   const fileRef = useRef(null);
@@ -345,6 +528,15 @@ function StatsView({ shows, episodes, settings, setSettings, onImportOPML, onRes
         </div>
       )}
 
+      <div onClick={onOpenPc} style={{ background: C.card, borderRadius: 16, padding: 16, marginBottom: 12, display: "flex", alignItems: "center", gap: 12, cursor: "pointer" }}>
+        <div style={{ width: 36, height: 36, borderRadius: 18, background: C.pc, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 16 }}>🎧</div>
+        <div style={{ flex: 1 }}>
+          <div style={{ fontWeight: 600 }}>Pocket Casts</div>
+          <div style={{ fontSize: 13, color: C.dim }}>{pc.token ? `Connected · synced ${ago(pc.lastSync)}` : "Not connected"}</div>
+        </div>
+        <div style={{ color: C.dim }}>›</div>
+      </div>
+
       <div style={{ background: C.card, borderRadius: 16, padding: 16, marginBottom: 12 }}>
         <div style={{ fontSize: 13, color: C.dim, marginBottom: 10 }}>Your data (stored only on this phone)</div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
@@ -354,7 +546,7 @@ function StatsView({ shows, episodes, settings, setSettings, onImportOPML, onRes
           <button style={btn(C.card2, C.text)} disabled={importing} onClick={() => fileRef.current.click()}>{importing || "Import…"}</button>
         </div>
         <div style={{ fontSize: 12, color: C.dim, marginTop: 10, lineHeight: 1.4 }}>
-          Import takes an OPML file (the subscriptions export from Pocket Casts, AntennaPod, Podcast Addict and most other podcast apps) or an Earshot backup.
+          Import takes an OPML subscriptions file from any podcast app, or an Earshot backup.
         </div>
         <input ref={fileRef} type="file" accept=".opml,.xml,.json,text/xml,application/json" onChange={handleFile} style={{ display: "none" }} />
       </div>
@@ -406,6 +598,7 @@ function AddSheet({ onClose, shows, onAddShow, openShow, onLogManual }) {
 
   return (
     <Sheet onClose={onClose} title="Find a podcast">
+      <div style={{ fontSize: 13, color: C.dim, marginBottom: 10 }}>Save shows to try later. To subscribe, open it in Pocket Casts.</div>
       <input style={input} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Show name or host" autoFocus />
       {loading && <div style={{ color: C.dim, padding: 16 }}>Searching…</div>}
       {error && <div style={{ color: C.accent2, padding: "12px 0" }}>{error}</div>}
@@ -421,55 +614,60 @@ function AddSheet({ onClose, shows, onAddShow, openShow, onLogManual }) {
               </div>
               {h ? <span style={{ color: C.accent, fontSize: 13, padding: "0 4px" }}>✓ {STATUS[h.status]}</span> : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <button onClick={() => onAddShow(r, "following")} style={{ ...btn(), padding: "5px 10px", fontSize: 13 }}>Follow</button>
-                  <button onClick={() => onAddShow(r, "trying")} style={{ ...btn(C.card2, C.dim), padding: "4px 10px", fontSize: 12 }}>Try later</button>
+                  <button onClick={() => onAddShow(r, "trying")} style={{ ...btn(), padding: "5px 10px", fontSize: 13 }}>Try later</button>
+                  <a href={pcShowLink(r)} target="_blank" rel="noopener" style={{ ...btn(C.card2, C.pc), padding: "4px 10px", fontSize: 12, textDecoration: "none", textAlign: "center" }}>Pocket Casts ↗</a>
                 </div>
               )}
             </div>
           );
         })}
       </div>
-      <button style={{ ...ghost, marginTop: 10 }} onClick={() => setManual(true)}>Log a listen that isn't in the directory →</button>
+      <button style={{ ...ghost, marginTop: 10 }} onClick={() => setManual(true)}>Log a listen by hand →</button>
     </Sheet>
   );
 }
 
-function ShowSheet({ show, saved, episodes, onClose, onSaveShow, onRemoveShow, onAddShow, play, playingId, paused, queueEp, markListened, openEp, seen }) {
+
+function ShowSheet({ show, saved, episodes, relay, onClose, onSaveShow, onRemoveShow, onAddShow, markListened, openEp }) {
   const [eps, setEps] = useState(null);
   const [err, setErr] = useState(null);
   const [hideDone, setHideDone] = useState(false);
   const [limit, setLimit] = useState(30);
   const [notes, setNotes] = useState(saved?.notes || "");
-  const manualOnly = !/^\d+$/.test(show.id);
+  const src = saved || show;
 
   useEffect(() => {
-    if (manualOnly) { setEps([]); return; }
-    fetchEpisodes(saved || show).then((r) => { setEps(r); if (saved) seen(show.id, r); }).catch((e) => setErr(e.message));
+    const load = src.pcUuid ? pcShowEpisodes(relay, src) : /^\d+$/.test(src.id) ? fetchEpisodes(src) : Promise.resolve([]);
+    load.then(setEps).catch(() => { setEps([]); setErr("Couldn't load the episode list — showing what you've logged."); });
   }, [show.id]);
 
-  const logged = Object.values(episodes).filter((e) => e.showId === show.id);
+  const logged = Object.values(episodes).filter((e) => e.showId === show.id || (src.pcUuid && e.showId === "pc:" + src.pcUuid));
   const listenedCount = logged.filter((e) => e.listenedAt).length;
-  const list = (eps || []).filter((e) => !(hideDone && episodes[e.id]?.listenedAt));
-  // manual entries / episodes older than the directory's 200-episode window still show up
-  const extra = manualOnly ? logged : [];
+  const fetched = eps || [];
+  const fetchedKeys = new Set(fetched.map((e) => norm(e.title)));
+  const extra = logged.filter((e) => !fetchedKeys.has(norm(e.title))); // manual logs + older eps beyond the fetched window
+  const stateOf = (ep) => episodes[ep.id] || logged.find((l) => norm(l.title) === norm(ep.title)) || {};
+  const all = [...fetched, ...extra].filter((e) => !(hideDone && stateOf(e).listenedAt));
+  const link = pcShowLink(src);
 
   return (
     <Sheet onClose={() => { if (saved && notes !== (saved.notes || "")) onSaveShow({ ...saved, notes }); onClose(); }} title="">
       <div style={{ display: "flex", gap: 14, alignItems: "flex-start", marginTop: -20 }}>
-        <Art item={show} size={96} radius={14} />
+        <Art item={src} size={96} radius={14} />
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontSize: 20, fontWeight: 700, lineHeight: 1.2 }}>{show.title}</div>
-          <div style={{ color: C.dim, fontSize: 14, marginTop: 4 }}>{show.author}</div>
+          <div style={{ fontSize: 20, fontWeight: 700, lineHeight: 1.2 }}>{src.title}</div>
+          <div style={{ color: C.dim, fontSize: 14, marginTop: 4 }}>{src.author}</div>
           {listenedCount > 0 && <div style={{ color: C.accent, fontSize: 13, marginTop: 4 }}>{listenedCount} episode{listenedCount === 1 ? "" : "s"} listened</div>}
+          {link && <a href={link} target="_blank" rel="noopener" style={{ display: "inline-block", marginTop: 8, color: C.pc, fontSize: 13, textDecoration: "none", fontWeight: 600 }}>Open in Pocket Casts ↗</a>}
         </div>
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 14 }}>
         {Object.keys(STATUS).map((k) => (
-          <button key={k} onClick={() => saved ? onSaveShow({ ...saved, status: k, lastSeen: k === "following" && saved.status !== "following" ? nowIso() : saved.lastSeen }) : onAddShow(show, k)}
-            style={chip(saved?.status === k)}>{STATUS[k]}</button>
+          <button key={k} onClick={() => saved ? onSaveShow({ ...saved, status: k }) : onAddShow(show, k)} style={chip(saved?.status === k)}>{STATUS[k]}</button>
         ))}
       </div>
+      {saved?.pcSynced && <div style={{ fontSize: 12, color: C.dim, marginTop: 6 }}>Subscribed in Pocket Casts — unsubscribe there and it moves to Dropped on the next sync.</div>}
 
       {saved && <>
         <span style={label}>Notes</span>
@@ -478,35 +676,34 @@ function ShowSheet({ show, saved, episodes, onClose, onSaveShow, onRemoveShow, o
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "18px 0 8px" }}>
         <div style={{ fontWeight: 700, fontSize: 16 }}>Episodes</div>
-        {eps && eps.length > 0 && <button onClick={() => setHideDone(!hideDone)} style={{ ...ghost, fontSize: 13, color: hideDone ? C.accent : C.dim }}>Hide listened</button>}
+        {all.length > 0 && <button onClick={() => setHideDone(!hideDone)} style={{ ...ghost, fontSize: 13, color: hideDone ? C.accent : C.dim }}>Hide listened</button>}
       </div>
-      {!eps && !err && <div style={{ color: C.dim, padding: 12 }}>Loading episodes…</div>}
-      {err && <div style={{ color: C.accent2, padding: 12 }}>{err}</div>}
-      {[...extra, ...list.slice(0, limit)].map((ep) => {
-        const st = episodes[ep.id] || {};
-        const isPlaying = playingId === ep.id && !paused;
+      {!eps && <div style={{ color: C.dim, padding: 12 }}>Loading episodes…</div>}
+      {err && <div style={{ color: C.dim, fontSize: 13, padding: "0 0 8px" }}>{err}</div>}
+      {eps && !all.length && <div style={{ color: C.dim, padding: 12 }}>No episodes to show.</div>}
+      {all.slice(0, limit).map((ep) => {
+        const st = stateOf(ep);
         return (
-          <EpisodeRow key={ep.id} ep={{ ...ep, showTitle: "" }} stored={st} onOpen={() => openEp(ep)} actions={
+          <EpisodeRow key={ep.id} ep={{ ...ep, showTitle: "" }} stored={st} onOpen={() => openEp({ ...ep, showTitle: src.title, ...st })} actions={
             <div style={{ display: "flex", gap: 6 }}>
-              {!st.listenedAt && <button onClick={() => queueEp(ep, !st.queued)} style={iconBtn(st.queued ? C.accent : C.card2, st.queued ? "#0d1a17" : C.accent)} aria-label={st.queued ? "Remove from Up Next" : "Add to Up Next"}>{st.queued ? "✓" : "＋"}</button>}
-              {!st.listenedAt && <button onClick={() => markListened(ep)} style={iconBtn(C.card2, C.dim)} aria-label="Mark listened">✓✓</button>}
-              {ep.audioUrl && <button onClick={() => play(ep)} style={iconBtn(C.card2, C.text)} aria-label={isPlaying ? "Pause" : "Play"}>{isPlaying ? "❚❚" : "▶"}</button>}
+              {!st.listenedAt && <button onClick={() => markListened({ ...ep, showTitle: src.title, artwork: src.artwork })} style={iconBtn(C.card2, C.accent)} aria-label="Mark listened">✓</button>}
+              {ep.pcUuid && openBtn(ep.pcUuid)}
             </div>} />
         );
       })}
-      {list.length > limit && <button onClick={() => setLimit(limit + 50)} style={{ ...btn(C.card, C.text), width: "100%", marginTop: 4 }}>Show more ({list.length - limit})</button>}
+      {all.length > limit && <button onClick={() => setLimit(limit + 50)} style={{ ...btn(C.card, C.text), width: "100%", marginTop: 4 }}>Show more ({all.length - limit})</button>}
 
-      {saved && <button style={{ ...ghost, color: C.accent2, marginTop: 16 }} onClick={() => { if (confirm(`Remove ${show.title}? Your listened history stays.`)) { onRemoveShow(show.id); onClose(); } }}>Remove show</button>}
+      {saved && <button style={{ ...ghost, color: C.accent2, marginTop: 16 }} onClick={() => { if (confirm(`Remove ${src.title}? Your listened history stays.`)) { onRemoveShow(show.id); onClose(); } }}>Remove show</button>}
     </Sheet>
   );
 }
 
-function EpisodeSheet({ ep, stored, onClose, onSave, onDelete, play, playingId, paused, queueEp, markListened }) {
+function EpisodeSheet({ ep, stored, onClose, onSave, onDelete, markListened }) {
   const st = stored || {};
   const [notes, setNotes] = useState(st.notes || "");
   const [more, setMore] = useState(false);
-  const isPlaying = playingId === ep.id && !paused;
-  const close = () => { if (stored && notes !== (st.notes || "")) onSave(ep.id, { notes }); onClose(); };
+  const close = () => { if (notes !== (st.notes || "")) onSave(ep, { notes }); onClose(); };
+  const progress = st.playedUpTo || ep.playedUpTo;
   return (
     <Sheet onClose={close} title="">
       <div style={{ display: "flex", gap: 14, marginTop: -20 }}>
@@ -514,27 +711,25 @@ function EpisodeSheet({ ep, stored, onClose, onSave, onDelete, play, playingId, 
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ fontSize: 13, color: C.dim }}>{ep.showTitle}</div>
           <div style={{ fontSize: 18, fontWeight: 700, lineHeight: 1.25, marginTop: 2 }}>{ep.title}</div>
-          <div style={{ fontSize: 13, color: C.dim, marginTop: 4 }}>{[ep.date && fmtDate(ep.date), fmtDur(ep.duration), st.position ? `stopped at ${fmtClock(st.position)}` : ""].filter(Boolean).join(" · ")}</div>
+          <div style={{ fontSize: 13, color: C.dim, marginTop: 4 }}>{[ep.date && fmtDate(ep.date), fmtDur(ep.duration), progress && !st.listenedAt ? `at ${fmtClock(progress)}` : ""].filter(Boolean).join(" · ")}</div>
         </div>
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 16 }}>
-        {ep.audioUrl && <button style={btn()} onClick={() => play(ep)}>{isPlaying ? "❚❚ Pause" : st.position ? "▶ Resume" : "▶ Play"}</button>}
-        {!st.listenedAt && <button style={btn(C.card2, C.text)} onClick={() => queueEp(ep, !st.queued)}>{st.queued ? "✓ In Up Next" : "＋ Up Next"}</button>}
+        {ep.pcUuid && <a href={pcEpisodeLink(ep.pcUuid)} target="_blank" rel="noopener" style={{ ...btn(C.pc, "#fff"), textDecoration: "none" }}>▶ Open in Pocket Casts</a>}
         {!st.listenedAt
           ? <button style={btn(C.card2, C.text)} onClick={() => markListened(ep)}>Mark listened</button>
-          : <button style={btn(C.card2, C.dim)} onClick={() => onSave(ep.id, { listenedAt: null })}>Mark unlistened</button>}
-        {stored && <button style={{ ...btn(C.card2, st.fav ? C.heart : C.dim), fontSize: 17 }} onClick={() => onSave(ep.id, { fav: !st.fav })} aria-label="Favorite">{st.fav ? "♥" : "♡"}</button>}
+          : <button style={btn(C.card2, C.dim)} onClick={() => onSave(ep, { listenedAt: null, approx: false, unlistened: true })}>Mark unlistened</button>}
+        <button style={{ ...btn(C.card2, st.fav ? C.heart : C.dim), fontSize: 17 }} onClick={() => onSave(ep, { fav: !st.fav })} aria-label="Favorite">{st.fav ? "♥" : "♡"}</button>
       </div>
 
       {st.listenedAt && <>
-        <span style={label}>Listened on</span>
-        <input type="date" style={{ ...input, width: 180 }} value={st.listenedAt} onChange={(e) => onSave(ep.id, { listenedAt: e.target.value || today() })} />
+        <span style={label}>Listened on{st.approx ? " (estimated)" : ""}</span>
+        <input type="date" style={{ ...input, width: 180 }} value={st.listenedAt} onChange={(e) => onSave(ep, { listenedAt: e.target.value || today(), approx: false })} />
+        {st.approx && <div style={{ fontSize: 12, color: C.dim, marginTop: 6 }}>Pocket Casts doesn't share when you listened, so your first sync guessed the release date. Fix it here if you remember.</div>}
       </>}
-      {stored && <>
-        <span style={label}>Notes</span>
-        <textarea style={{ ...input, minHeight: 80, resize: "vertical", fontSize: 15 }} value={notes} placeholder="Takeaways, a quote, something to look up…" onChange={(e) => setNotes(e.target.value)} />
-      </>}
+      <span style={label}>Notes</span>
+      <textarea style={{ ...input, minHeight: 80, resize: "vertical", fontSize: 15 }} value={notes} placeholder="Takeaways, a quote, something to look up…" onChange={(e) => setNotes(e.target.value)} />
 
       {ep.description && (
         <>
@@ -543,31 +738,8 @@ function EpisodeSheet({ ep, stored, onClose, onSave, onDelete, play, playingId, 
           {ep.description.length > 280 && <button style={{ ...ghost, padding: "4px 0" }} onClick={() => setMore(!more)}>{more ? "Less" : "More"}</button>}
         </>
       )}
-      {stored && <div style={{ marginTop: 14 }}><button style={{ ...ghost, color: C.accent2, padding: 0 }} onClick={() => { if (confirm("Forget this episode (removes it from Up Next and Listened)?")) { onDelete(ep.id); onClose(); } }}>Forget episode</button></div>}
+      {stored && <div style={{ marginTop: 14 }}><button style={{ ...ghost, color: C.accent2, padding: 0 }} onClick={() => { if (confirm("Forget this episode? (A later sync may bring it back if it's in your Pocket Casts history.)")) { onDelete(ep.id); onClose(); } }}>Forget episode</button></div>}
     </Sheet>
-  );
-}
-
-function MiniPlayer({ ep, pos, dur, paused, speed, toggle, skip, seek, cycleSpeed, open }) {
-  const total = dur || ep.duration || 0;
-  return (
-    <div style={{ position: "fixed", left: 0, right: 0, bottom: "calc(62px + env(safe-area-inset-bottom))", zIndex: 19, display: "flex", justifyContent: "center", padding: "0 8px" }}>
-      <div style={{ background: C.card2, borderRadius: 16, width: "100%", maxWidth: 544, boxShadow: "0 6px 24px rgba(0,0,0,.45)", overflow: "hidden" }}>
-        <input type="range" min={0} max={total || 1} step={1} value={Math.min(pos, total || 1)} onChange={(e) => seek(+e.target.value)}
-          style={{ width: "100%", margin: 0, display: "block", height: 14, accentColor: C.accent }} aria-label="Seek" />
-        <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "2px 10px 10px" }}>
-          <div onClick={open}><Art item={ep} size={40} radius={8} /></div>
-          <div onClick={open} style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{ep.title}</div>
-            <div style={{ fontSize: 11, color: C.dim }}>{fmtClock(pos)} / {fmtClock(total)}</div>
-          </div>
-          <button onClick={cycleSpeed} style={{ ...ghost, padding: "4px 6px", fontSize: 12, color: speed !== 1 ? C.accent : C.dim, minWidth: 36 }}>{speed}×</button>
-          <button onClick={() => skip(-15)} style={{ ...ghost, padding: "4px 6px", fontSize: 13, color: C.text }} aria-label="Back 15 seconds">↺15</button>
-          <button onClick={toggle} style={iconBtn(C.accent, "#0d1a17")} aria-label={paused ? "Play" : "Pause"}>{paused ? "▶" : "❚❚"}</button>
-          <button onClick={() => skip(30)} style={{ ...ghost, padding: "4px 6px", fontSize: 13, color: C.text }} aria-label="Forward 30 seconds">30↻</button>
-        </div>
-      </div>
-    </div>
   );
 }
 
@@ -579,218 +751,133 @@ const TABS = [
   { id: "stats", label: "Year", icon: "✦" },
 ];
 const TITLES = { upnext: "Up Next", shows: "Shows", listened: "Listened", stats: "Your year" };
-const SPEEDS = [1, 1.25, 1.5, 1.75, 2, 0.8];
+const LISTS_KEY = "earshot:pc-lists-v1";
 
 function App() {
   const [shows, setShows] = useState(() => load(SHOWS_KEY, []));
   const [episodes, setEpisodes] = useState(() => load(EPS_KEY, {}));
-  const [recent, setRecent] = useState(() => load(RECENT_KEY, {}));
-  const [settings, setSettings] = useState(() => load(SETTINGS_KEY, { goals: {}, speed: 1 }));
+  const [settings, setSettings] = useState(() => load(SETTINGS_KEY, { goals: {}, pc: {}, relay: "" }));
+  const [lists, setLists] = useState(() => load(LISTS_KEY, { upNext: [], inProgress: [] }));
   const [tab, setTab] = useState("upnext");
   const [adding, setAdding] = useState(false);
   const [openShow, setOpenShow] = useState(null);
   const [openEpisode, setOpenEpisode] = useState(null);
+  const [pcOpen, setPcOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const [importing, setImporting] = useState(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState(null);
+  const pc = settings.pc || {};
 
-  // player
-  const audioRef = useRef(null);
-  const [playingId, setPlayingId] = useState(null);
-  const [paused, setPaused] = useState(true);
-  const [pos, setPos] = useState(0);
-  const [dur, setDur] = useState(0);
-  const lastSaved = useRef(0);
-  const epsRef = useRef(episodes); epsRef.current = episodes;
-  const playingRef = useRef(null); playingRef.current = playingId;
+  const ref = useRef({}); ref.current = { shows, episodes, settings };
 
   useEffect(() => save(SHOWS_KEY, shows), [shows]);
   useEffect(() => save(EPS_KEY, episodes), [episodes]);
-  useEffect(() => save(RECENT_KEY, recent), [recent]);
   useEffect(() => save(SETTINGS_KEY, settings), [settings]);
-  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 2500); return () => clearTimeout(t); }, [toast]);
+  useEffect(() => save(LISTS_KEY, lists), [lists]);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 2800); return () => clearTimeout(t); }, [toast]);
   useEffect(() => { navigator.storage?.persist?.(); }, []);
 
   // ---- episode store ----
-  const meta = (ep) => ({ id: ep.id, showId: ep.showId, showTitle: ep.showTitle, artwork: ep.artwork, title: ep.title, date: ep.date, duration: ep.duration, audioUrl: ep.audioUrl, description: (ep.description || "").slice(0, 2000) });
+  const meta = (ep) => ({ id: ep.id, pcUuid: ep.pcUuid || null, showId: ep.showId || null, showTitle: ep.showTitle || "", artwork: ep.artwork || null, title: ep.title, date: ep.date || null, duration: ep.duration || null, description: (ep.description || "").slice(0, 2000) });
   const upsert = (ep, fields) => setEpisodes((all) => ({ ...all, [ep.id]: { ...meta(ep), ...(all[ep.id] || {}), ...fields } }));
-  const patch = (id, fields) => setEpisodes((all) => all[id] ? { ...all, [id]: { ...all[id], ...fields } } : all);
   const forget = (id) => setEpisodes((all) => { const n = { ...all }; delete n[id]; return n; });
-
-  const queueEp = (ep, on = true) => {
-    upsert(ep, on ? { queued: true, queueOrder: Date.now(), dismissed: true } : { queued: false });
-    setToast(on ? "Added to Up Next" : "Removed from Up Next");
-  };
-  const markListened = (ep) => {
-    upsert(ep, { listenedAt: today(), queued: false, position: 0, dismissed: true });
-    setToast("Marked listened ✓");
-  };
+  const markListened = (ep) => { upsert(ep, { listenedAt: today(), approx: false, unlistened: false }); setToast("Marked listened ✓"); };
 
   // ---- shows ----
   const addShow = (r, status) => {
-    setShows((ss) => ss.some((s) => s.id === r.id) ? ss.map((s) => s.id === r.id ? { ...s, status } : s) : [...ss, { ...r, status, addedAt: today(), lastSeen: nowIso(), notes: "" }]);
-    setToast(status === "following" ? `Following ${r.title}` : `Saved to ${STATUS[status]}`);
+    setShows((ss) => ss.some((s) => s.id === r.id) ? ss.map((s) => (s.id === r.id ? { ...s, status } : s)) : [...ss, { ...r, status, addedAt: today(), notes: "" }]);
+    setToast(`Saved to ${STATUS[status]}`);
   };
   const saveShow = (s) => setShows((ss) => ss.map((x) => (x.id === s.id ? s : x)));
-  const removeShow = (id) => { setShows((ss) => ss.filter((s) => s.id !== id)); setRecent((r) => { const n = { ...r }; delete n[id]; return n; }); };
-  const markSeen = (showId, eps) => {
-    setShows((ss) => ss.map((s) => (s.id === showId ? { ...s, lastSeen: nowIso() } : s)));
-    setRecent((r) => ({ ...r, [showId]: eps.slice(0, 15) }));
-  };
+  const removeShow = (id) => setShows((ss) => ss.filter((s) => s.id !== id));
 
-  // ---- check followed shows for new episodes (at most once an hour) ----
+  // ---- Pocket Casts sync ----
+  const sync = async (silent = false, tokenOverride, relayOverride) => {
+    const st = ref.current.settings;
+    const token = tokenOverride || st.pc?.token;
+    if (!token) return;
+    setSyncing(true); setSyncError(null);
+    try {
+      const snap = await pcFetchAll(relayOverride ?? st.relay, token);
+      const cur = ref.current;
+      const res = mergeSync({ shows: cur.shows, episodes: cur.episodes, first: !st.pc?.lastSync, ...snap });
+      setShows(res.shows); setEpisodes(res.episodes); setLists({ upNext: res.upNext, inProgress: res.inProgress });
+      setSettings((s) => ({ ...s, pc: { ...s.pc, lastSync: Date.now() } }));
+      if (!silent || res.added) setToast(res.added ? `Synced · ${res.added} new listen${res.added === 1 ? "" : "s"}` : "Synced · nothing new");
+    } catch (e) {
+      if (e.auth) { setSettings((s) => ({ ...s, pc: { ...s.pc, token: null } })); setToast("Pocket Casts signed you out — reconnect"); }
+      setSyncError(e);
+    }
+    setSyncing(false);
+  };
+  const connect = async (email, password, relay) => {
+    const token = await pcLogin(relay, email, password);
+    setSettings((s) => ({ ...s, relay, pc: { email, token, lastSync: s.pc?.email === email ? s.pc.lastSync : null } }));
+    await sync(false, token, relay);
+  };
+  useEffect(() => { if (pc.token && Date.now() - (pc.lastSync || 0) > 20 * 60e3) sync(true); }, []);
   useEffect(() => {
-    if (Date.now() - (settings.lastCheck || 0) < 3600e3) return;
-    let cancelled = false;
-    (async () => {
-      const follow = shows.filter((s) => s.status === "following" && /^\d+$/.test(s.id));
-      for (const s of follow) {
-        if (cancelled) return;
-        try { const eps = await fetchEpisodes(s, 15); setRecent((r) => ({ ...r, [s.id]: eps })); } catch (e) {}
-      }
-      if (!cancelled) setSettings((st) => ({ ...st, lastCheck: Date.now() }));
-    })();
-    return () => { cancelled = true; };
+    const onVis = () => { const p = ref.current.settings.pc || {}; if (document.visibilityState === "visible" && p.token && Date.now() - (p.lastSync || 0) > 20 * 60e3) sync(true); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
 
-  const { fresh, newCount } = useMemo(() => {
-    const fresh = [], newCount = {};
-    shows.filter((s) => s.status === "following").forEach((s) => {
-      (recent[s.id] || []).forEach((ep) => {
-        const st = episodes[ep.id];
-        if (ep.date && ep.date > (s.lastSeen || "") && !(st && (st.listenedAt || st.queued || st.dismissed))) {
-          fresh.push(ep); newCount[s.id] = (newCount[s.id] || 0) + 1;
-        }
-      });
-    });
-    fresh.sort((a, b) => b.date.localeCompare(a.date));
-    return { fresh, newCount };
-  }, [shows, recent, episodes]);
-
-  const queue = useMemo(() => Object.values(episodes).filter((e) => e.queued).sort((a, b) => a.queueOrder - b.queueOrder), [episodes]);
   const listened = useMemo(() => Object.values(episodes).filter((e) => e.listenedAt).sort((a, b) => b.listenedAt.localeCompare(a.listenedAt)), [episodes]);
 
-  const reorder = (id, dir) => {
-    const i = queue.findIndex((e) => e.id === id), j = i + dir;
-    if (j < 0 || j >= queue.length) return;
-    const a = queue[i], b = queue[j];
-    setEpisodes((all) => ({ ...all, [a.id]: { ...all[a.id], queueOrder: b.queueOrder }, [b.id]: { ...all[b.id], queueOrder: a.queueOrder } }));
-  };
-
-  // ---- player ----
-  const play = (ep) => {
-    const a = audioRef.current;
-    if (playingRef.current === ep.id) { a.paused ? a.play().catch(() => {}) : a.pause(); return; }
-    if (playingRef.current) patch(playingRef.current, { position: Math.floor(a.currentTime) });
-    upsert(ep, {});
-    const start = epsRef.current[ep.id]?.position || 0;
-    setPlayingId(ep.id); setPos(start); setDur(ep.duration || 0);
-    a.src = ep.audioUrl;
-    a.playbackRate = settings.speed || 1;
-    a.addEventListener("loadedmetadata", () => { if (start && (!a.duration || start < a.duration - 10)) a.currentTime = start; a.playbackRate = settings.speed || 1; }, { once: true });
-    a.play().catch(() => setToast("Couldn't play that episode"));
-    if ("mediaSession" in navigator) {
-      navigator.mediaSession.metadata = new MediaMetadata({ title: ep.title, artist: ep.showTitle, artwork: ep.artwork ? [{ src: ep.artwork, sizes: "600x600" }] : [] });
-    }
-  };
-  const playingEp = playingId ? episodes[playingId] : null;
-
-  useEffect(() => {
-    const a = audioRef.current;
-    const onTime = () => {
-      setPos(a.currentTime);
-      if (Math.abs(a.currentTime - lastSaved.current) > 10 && playingRef.current) { lastSaved.current = a.currentTime; patch(playingRef.current, { position: Math.floor(a.currentTime) }); }
-    };
-    const onPlay = () => setPaused(false);
-    const onPause = () => { setPaused(true); if (playingRef.current) patch(playingRef.current, { position: Math.floor(a.currentTime) }); };
-    const onDur = () => { if (isFinite(a.duration)) setDur(a.duration); };
-    const onEnded = () => {
-      const id = playingRef.current; if (!id) return;
-      const ep = epsRef.current[id];
-      patch(id, { listenedAt: today(), queued: false, position: 0, duration: ep?.duration || Math.round(a.duration) || null });
-      setToast("Finished — marked listened ✓");
-      const next = Object.values(epsRef.current).filter((e) => e.queued && e.id !== id && e.audioUrl).sort((x, y) => x.queueOrder - y.queueOrder)[0];
-      if (next) setTimeout(() => play(next), 600); else { setPlayingId(null); setPaused(true); }
-    };
-    a.addEventListener("timeupdate", onTime); a.addEventListener("play", onPlay); a.addEventListener("pause", onPause);
-    a.addEventListener("durationchange", onDur); a.addEventListener("ended", onEnded);
-    if ("mediaSession" in navigator) {
-      const ms = navigator.mediaSession;
-      ms.setActionHandler("play", () => a.play()); ms.setActionHandler("pause", () => a.pause());
-      ms.setActionHandler("seekbackward", () => (a.currentTime = Math.max(0, a.currentTime - 15)));
-      ms.setActionHandler("seekforward", () => (a.currentTime = a.currentTime + 30));
-    }
-    return () => {
-      a.removeEventListener("timeupdate", onTime); a.removeEventListener("play", onPlay); a.removeEventListener("pause", onPause);
-      a.removeEventListener("durationchange", onDur); a.removeEventListener("ended", onEnded);
-    };
-  }, [settings.speed]);
-
-  const cycleSpeed = () => {
-    const next = SPEEDS[(SPEEDS.indexOf(settings.speed || 1) + 1) % SPEEDS.length];
-    setSettings({ ...settings, speed: next }); audioRef.current.playbackRate = next;
-  };
-
-  // ---- import ----
+  // ---- OPML import (for shows not in Pocket Casts, or other apps) ----
   const importOPML = async (feeds) => {
-    const known = new Set(shows.map((s) => s.feedUrl).filter(Boolean));
-    const todo = feeds.filter((f) => !known.has(f.feedUrl));
+    const known = new Set(shows.map((s) => norm(s.title)));
+    const todo = feeds.filter((f) => !known.has(norm(f.title)));
     const added = [];
     for (let i = 0; i < todo.length; i++) {
       const f = todo[i];
       setImporting(`Importing ${i + 1}/${todo.length}…`);
       let match = null;
-      try {
-        const res = await searchShows(f.title);
-        match = res.find((r) => r.feedUrl === f.feedUrl) || res.find((r) => r.title.toLowerCase() === f.title.toLowerCase()) || null;
-      } catch (e) {}
+      try { const res = await searchShows(f.title); match = res.find((r) => r.feedUrl === f.feedUrl) || res.find((r) => norm(r.title) === norm(f.title)) || null; } catch (e) {}
       const s = match || { id: uid("s"), title: f.title, author: "", artwork: null, feedUrl: f.feedUrl, genre: "" };
-      if (!shows.some((x) => x.id === s.id) && !added.some((x) => x.id === s.id)) added.push({ ...s, status: "following", addedAt: today(), lastSeen: nowIso(), notes: "" });
+      if (!added.some((x) => x.id === s.id)) added.push({ ...s, status: "following", addedAt: today(), notes: "" });
     }
     setShows((ss) => [...ss, ...added]);
-    setSettings((st) => ({ ...st, lastCheck: 0 }));
     setImporting(null);
     setToast(`Imported ${added.length} show${added.length === 1 ? "" : "s"}${feeds.length - todo.length ? ` (${feeds.length - todo.length} already here)` : ""}`);
   };
 
-  const listenedHours = (listened.filter((e) => e.listenedAt.startsWith(String(new Date().getFullYear()))).reduce((a, e) => a + (e.duration || 0), 0) / 3600);
+  const yr = String(new Date().getFullYear());
+  const hrs = listened.filter((e) => e.listenedAt.startsWith(yr)).reduce((a, e) => a + (e.duration || 0), 0) / 3600;
+  const syncLine = <SyncLine pc={pc} syncing={syncing} onSync={() => sync(false)} syncError={syncError} onOpenPc={() => setPcOpen(true)} />;
+  const upCount = (lists.inProgress || []).length + (lists.upNext || []).filter((e) => !(lists.inProgress || []).some((p) => p.id === e.id)).length;
 
   return (
     <div style={{ minHeight: "100vh", background: C.bg, color: C.text, fontFamily: "system-ui, -apple-system, Roboto, sans-serif" }}>
-      <audio ref={audioRef} preload="metadata" />
       <header style={{ padding: "calc(18px + env(safe-area-inset-top)) 20px 10px", maxWidth: 560, margin: "0 auto" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
           <h1 style={{ margin: 0, fontWeight: 800, fontSize: 28, letterSpacing: -0.5 }}>{TITLES[tab]}</h1>
-          <span style={{ color: C.dim, fontSize: 13 }}>{listenedHours >= 10 ? Math.round(listenedHours) : listenedHours.toFixed(1)} hrs in {new Date().getFullYear()}</span>
+          <span style={{ color: C.dim, fontSize: 13 }}>{hrs >= 10 ? Math.round(hrs) : hrs.toFixed(1)} hrs in {yr}</span>
         </div>
       </header>
 
-      <main style={{ padding: `6px 16px calc(${playingEp ? 190 : 110}px + env(safe-area-inset-bottom))`, maxWidth: 560, margin: "0 auto" }}>
-        {tab === "upnext" && <UpNextView queue={queue} fresh={fresh} episodes={episodes} playingId={playingId} paused={paused} play={play} openEp={setOpenEpisode}
-          queueEp={queueEp} reorder={reorder}
-          dismiss={(ep) => upsert(ep, { dismissed: true })}
-          dismissAll={() => setEpisodes((all) => { const n = { ...all }; fresh.forEach((ep) => (n[ep.id] = { ...meta(ep), ...(n[ep.id] || {}), dismissed: true })); return n; })} />}
-        {tab === "shows" && <ShowsView shows={shows} newCount={newCount} openShow={setOpenShow} />}
-        {tab === "listened" && <ListenedView eps={listened} openEp={setOpenEpisode} />}
+      <main style={{ padding: "6px 16px calc(110px + env(safe-area-inset-bottom))", maxWidth: 560, margin: "0 auto" }}>
+        {tab === "upnext" && <UpNextView pc={pc} lists={lists} episodes={episodes} openEp={setOpenEpisode} onOpenPc={() => setPcOpen(true)} syncLine={syncLine} />}
+        {tab === "shows" && <>{syncLine}<ShowsView shows={shows} newCount={{}} openShow={setOpenShow} /></>}
+        {tab === "listened" && <>{syncLine}<ListenedView eps={listened} openEp={setOpenEpisode} /></>}
         {tab === "stats" && <StatsView shows={shows} episodes={episodes} settings={settings} setSettings={setSettings} onImportOPML={importOPML} importing={importing}
-          onRestore={(d) => { setShows(d.shows); setEpisodes(d.episodes); if (d.settings) setSettings(d.settings); setToast("Backup restored"); }} />}
+          pc={pc} onOpenPc={() => setPcOpen(true)}
+          onRestore={(d) => { setShows(d.shows); setEpisodes(d.episodes); if (d.settings) setSettings({ ...d.settings, pc: settings.pc }); setToast("Backup restored"); }} />}
       </main>
 
       {tab !== "stats" && (
-        <button onClick={() => setAdding(true)} aria-label="Find a podcast"
-          style={{ position: "fixed", right: 20, bottom: `calc(${playingEp ? 160 : 84}px + env(safe-area-inset-bottom))`, width: 56, height: 56, borderRadius: 28, background: C.accent, color: "#0d1a17", fontSize: 30, boxShadow: "0 6px 20px rgba(0,0,0,.4)", zIndex: 10 }}>+</button>
+        <button onClick={() => setAdding(true)} aria-label="Add"
+          style={{ position: "fixed", right: 20, bottom: "calc(84px + env(safe-area-inset-bottom))", width: 56, height: 56, borderRadius: 28, background: C.accent, color: "#0d1a17", fontSize: 30, boxShadow: "0 6px 20px rgba(0,0,0,.4)", zIndex: 10 }}>+</button>
       )}
-
-      {playingEp && <MiniPlayer ep={playingEp} pos={pos} dur={dur} paused={paused} speed={settings.speed || 1}
-        toggle={() => play(playingEp)} skip={(s) => (audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime + s))}
-        seek={(t) => (audioRef.current.currentTime = t)} cycleSpeed={cycleSpeed} open={() => setOpenEpisode(playingEp)} />}
 
       <nav style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: "rgba(17,26,31,.97)", backdropFilter: "blur(10px)", borderTop: `1px solid ${C.line}`, paddingBottom: "env(safe-area-inset-bottom)", zIndex: 20 }}>
         <div style={{ display: "flex", maxWidth: 560, margin: "0 auto" }}>
           {TABS.map((t) => {
-            const n = t.id === "upnext" ? queue.length + fresh.length : t.id === "shows" ? Object.keys(newCount).length : 0;
+            const n = t.id === "upnext" ? upCount : 0;
             return (
               <button key={t.id} onClick={() => setTab(t.id)}
-                style={{ flex: 1, background: "transparent", color: tab === t.id ? C.accent : C.dim, padding: "10px 0 12px", display: "flex", flexDirection: "column", alignItems: "center", gap: 2, position: "relative" }}>
+                style={{ flex: 1, background: "transparent", color: tab === t.id ? C.accent : C.dim, padding: "10px 0 12px", display: "flex", flexDirection: "column", alignItems: "center", gap: 2 }}>
                 <span style={{ fontSize: 19, filter: tab === t.id ? "none" : "grayscale(1) opacity(.7)" }}>{t.icon}</span>
                 <span style={{ fontSize: 11 }}>{t.label}{n ? ` · ${n}` : ""}</span>
               </button>
@@ -800,16 +887,17 @@ function App() {
       </nav>
 
       {adding && <AddSheet onClose={() => setAdding(false)} shows={shows} onAddShow={addShow} openShow={(s) => setOpenShow(s)}
-        onLogManual={(ep) => { upsert(ep, { listenedAt: ep.listenedAt, dismissed: true }); setToast("Logged ✓"); }} />}
-      {openShow && <ShowSheet key={openShow.id} show={openShow} saved={shows.find((s) => s.id === openShow.id)} episodes={episodes}
-        onClose={() => setOpenShow(null)} onSaveShow={saveShow} onRemoveShow={removeShow} onAddShow={addShow} seen={markSeen}
-        play={play} playingId={playingId} paused={paused} queueEp={queueEp} markListened={markListened} openEp={setOpenEpisode} />}
-      {openEpisode && <EpisodeSheet key={openEpisode.id} ep={episodes[openEpisode.id] || openEpisode} stored={episodes[openEpisode.id]}
-        onClose={() => setOpenEpisode(null)} onSave={patch} onDelete={forget}
-        play={play} playingId={playingId} paused={paused} queueEp={queueEp} markListened={markListened} />}
+        onLogManual={(ep) => { upsert(ep, { listenedAt: ep.listenedAt }); setToast("Logged ✓"); }} />}
+      {openShow && <ShowSheet key={openShow.id} show={openShow} saved={shows.find((s) => s.id === openShow.id)} episodes={episodes} relay={settings.relay}
+        onClose={() => setOpenShow(null)} onSaveShow={saveShow} onRemoveShow={removeShow} onAddShow={addShow} markListened={markListened} openEp={setOpenEpisode} />}
+      {openEpisode && <EpisodeSheet key={openEpisode.id} ep={{ ...openEpisode, ...(episodes[openEpisode.id] || {}) }} stored={episodes[openEpisode.id]}
+        onClose={() => setOpenEpisode(null)} onSave={upsert} onDelete={forget} markListened={markListened} />}
+      {pcOpen && <PcSheet pc={pc} relay={settings.relay} onClose={() => setPcOpen(false)} onConnect={connect} syncing={syncing} syncError={syncError}
+        onSync={() => sync(false)} onRelay={(r) => setSettings((s) => ({ ...s, relay: r }))}
+        onDisconnect={() => { setSettings((s) => ({ ...s, pc: { email: s.pc?.email } })); setLists({ upNext: [], inProgress: [] }); setSyncError(null); }} />}
 
       {toast && (
-        <div style={{ position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: `calc(${playingEp ? 170 : 150}px + env(safe-area-inset-bottom))`, background: C.card2, color: C.text, padding: "10px 18px", borderRadius: 20, fontSize: 14, zIndex: 60, boxShadow: "0 4px 16px rgba(0,0,0,.4)", whiteSpace: "nowrap" }}>{toast}</div>
+        <div style={{ position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: "calc(150px + env(safe-area-inset-bottom))", background: C.card2, color: C.text, padding: "10px 18px", borderRadius: 20, fontSize: 14, zIndex: 60, boxShadow: "0 4px 16px rgba(0,0,0,.4)", whiteSpace: "nowrap" }}>{toast}</div>
       )}
     </div>
   );
