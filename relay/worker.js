@@ -1,13 +1,24 @@
-// Earshot relay for Pocket Casts — a Cloudflare Worker (free plan is plenty).
-// It forwards requests from your Earshot site to Pocket Casts and adds the
-// headers browsers need. It stores nothing and only answers your own site.
+// Relay for Earshot (Pocket Casts) and Bedside (Hoopla) — a Cloudflare Worker (free plan is plenty).
+// It forwards requests from your own site to these services and adds the headers browsers need.
+// It stores nothing and refuses requests from any other site.
 //   <relay>/api/...     -> https://api.pocketcasts.com/...
 //   <relay>/podcast/... -> https://podcast-api.pocketcasts.com/...
+//   <relay>/hoopla/...  -> https://patron-api-gateway.hoopladigital.com/...
 
 const ALLOWED_ORIGIN = "https://meander7.github.io";
 const HOSTS = {
   api: "https://api.pocketcasts.com",
   podcast: "https://podcast-api.pocketcasts.com",
+  hoopla: "https://patron-api-gateway.hoopladigital.com",
+};
+// Hoopla's servers expect to be talking to their own website.
+const EXTRA_HEADERS = {
+  hoopla: {
+    "Origin": "https://www.hoopladigital.com",
+    "Referer": "https://www.hoopladigital.com/",
+    "apollographql-client-name": "hoopla-www",
+    "apollographql-client-version": "5.3.5",
+  },
 };
 
 export default {
@@ -26,7 +37,7 @@ export default {
     const [, host, ...rest] = url.pathname.split("/");
     if (!HOSTS[host]) return new Response("Not found", { status: 404, headers: cors });
 
-    const headers = { "Content-Type": request.headers.get("Content-Type") || "application/json" };
+    const headers = { "Content-Type": request.headers.get("Content-Type") || "application/json", ...(EXTRA_HEADERS[host] || {}) };
     const auth = request.headers.get("Authorization");
     if (auth) headers.Authorization = auth;
 
