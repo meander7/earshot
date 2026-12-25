@@ -49,6 +49,19 @@ async function fetchEpisodes(show, limit = 200) {
 }
 
 
+// ---------- listens ----------
+// Each episode keeps every listen: listens = [{ date, approx?, src: "pc" | "replay" | "manual", ts }].
+// listenedAt always mirrors the most recent listen, so "has it been listened to" checks stay simple.
+const listensOf = (e) => e.listens || (e.listenedAt ? [{ date: e.listenedAt, approx: !!e.approx, src: "old" }] : []);
+const withListens = (e, listens) => {
+  const L = [...listens].sort((a, b) => a.date.localeCompare(b.date));
+  const last = L[L.length - 1];
+  return { ...e, listens: L, listenedAt: last ? last.date : null, approx: last ? !!last.approx : false };
+};
+const migrateEpisodes = (eps) => { const n = {}; Object.values(eps || {}).forEach((e) => { n[e.id] = e.listens ? e : withListens(e, listensOf(e)); }); return n; };
+const flatListens = (episodes) => Object.values(episodes).flatMap((e) => listensOf(e).map((l, i, all) => ({ ...l, ep: e, nth: i + 1, total: all.length })));
+const ordinal = (n) => n + (["th", "st", "nd", "rd"][(n % 100 > 10 && n % 100 < 14) ? 0 : n % 10] || "th");
+
 // ---------- Pocket Casts (unofficial API — the one its web player uses) ----------
 // Can break without notice. If Pocket Casts refuses requests from this site, a relay
 // (see RELAY.md) forwards them: <relay>/api/... -> api.pocketcasts.com, <relay>/podcast/... -> podcast-api.pocketcasts.com
@@ -103,7 +116,7 @@ async function pcShowEpisodes(relay, show) {
 }
 
 // Pure merge of a Pocket Casts snapshot into local data. Never deletes anything local.
-function mergeSync({ shows, episodes, first, subs, history, upNext, inProgress }) {
+function mergeSync({ shows, episodes, first, lastSync, subs, history, upNext, inProgress }) {
   const shows2 = shows.map((s) => ({ ...s }));
   const byPc = {};
   shows2.forEach((s) => { if (s.pcUuid) byPc[s.pcUuid] = s; });
@@ -137,35 +150,65 @@ function mergeSync({ shows, episodes, first, subs, history, upNext, inProgress }
     };
   };
 
-  let added = 0;
-  history.forEach((e) => {
+  // Resolve each history item to a local episode id first.
+  const ids = history.map((e) => { const m = toMeta(e); return eps[m.id] ? m.id : byKey[key(m.showTitle, m.title)] || m.id; });
+
+  // Relisten detection. Pocket Casts keeps one history entry per episode, most recently played first,
+  // with no dates. Playing an old episode again moves it to the front, so after a replay the list looks like
+  // [things played since the last sync] + [everything else, still in its old order]. Walk back from the end
+  // while the old order holds; whatever is left at the front was played since the last sync.
+  const prevRank = ids.map((id) => (eps[id] && eps[id].pcRank != null ? eps[id].pcRank : null));
+  let boundary = history.length;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (prevRank[i] == null) break;
+    if (i + 1 < history.length && prevRank[i] >= prevRank[i + 1]) break;
+    boundary = i;
+  }
+
+  let added = 0, relistens = 0;
+  const stamp = Date.now();
+  const inHistory = new Set(ids);
+  history.forEach((e, i) => {
     const m = toMeta(e);
-    const id = eps[m.id] ? m.id : byKey[key(m.showTitle, m.title)] || m.id;
+    const id = ids[i];
     const cur = eps[id];
-    const next = { ...m, ...(cur || {}), id, pcUuid: m.pcUuid, playedUpTo: m.playedUpTo, duration: (cur && cur.duration) || m.duration,
+    let next = { ...m, ...(cur || {}), id, pcUuid: m.pcUuid, playedUpTo: m.playedUpTo, duration: (cur && cur.duration) || m.duration,
       showId: (cur && cur.showId) || m.showId, artwork: (cur && cur.artwork) || m.artwork };
     const played = e.playingStatus === 3 || e.isPlayed === true;
-    if (played && !(cur && cur.listenedAt) && !(cur && cur.unlistened)) {
+    const prior = cur ? listensOf(cur) : [];
+    if (played && !prior.length && !(cur && cur.unlistened)) {
       // Pocket Casts doesn't say *when* you listened. After the first sync, new listens get the sync date
       // (accurate if you open the app most days). On the very first sync, use the release date as a rough guess.
-      next.listenedAt = first ? (m.date || today()).slice(0, 10) : today();
-      next.approx = first;
+      next = withListens(next, [{ date: first ? (m.date || today()).slice(0, 10) : today(), approx: first, src: "pc", ts: stamp }]);
       added++;
+    } else if (played && prior.length && !first) {
+      const movedUp = i < boundary && prevRank[i] != null;
+      const sawReplayStart = cur.pcStatus === 2 && cur.pcStatusWhileListened;
+      const loggedSinceSync = prior.some((l) => (l.ts || 0) > (lastSync || 0)); // you already tapped "Listened again"
+      if ((movedUp || sawReplayStart) && !loggedSinceSync) {
+        next = withListens(next, [...prior, { date: today(), src: "replay", ts: stamp }]);
+        relistens++;
+      }
     }
+    next.pcStatus = e.playingStatus;
+    next.pcStatusWhileListened = listensOf(next).length > 0;
+    next.pcRank = i;
     if (e.starred) next.fav = true;
     eps[id] = next;
     byKey[key(m.showTitle, m.title)] = id;
   });
+  // ranks only mean something relative to the latest history list
+  Object.keys(eps).forEach((id) => { if (eps[id].pcRank != null && !inHistory.has(id)) eps[id] = { ...eps[id], pcRank: null }; });
 
   const list = (arr) => arr.map((e) => { const m = toMeta(e); return { ...m, ...(eps[m.id] || {}), playedUpTo: m.playedUpTo || (eps[m.id] || {}).playedUpTo || 0 }; });
-  return { shows: shows2, episodes: eps, upNext: list(upNext), inProgress: list(inProgress), added };
+  return { shows: shows2, episodes: eps, upNext: list(upNext), inProgress: list(inProgress), added, relistens };
 }
 
 // ---------- export / import ----------
 const csvCell = (v) => { const s = v == null ? "" : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-function listenedCSV(eps) {
-  const rows = [["Show", "Episode", "Released", "Listened", "Minutes", "Favorite", "Notes"].join(",")];
-  eps.forEach((e) => rows.push([e.showTitle, e.title, (e.date || "").slice(0, 10), e.listenedAt, e.duration ? Math.round(e.duration / 60) : "", e.fav ? "yes" : "", e.notes].map(csvCell).join(",")));
+function listenedCSV(listens) {
+  const rows = [["Show", "Episode", "Released", "Listened", "Date is estimated", "Listen #", "Minutes", "Favorite", "Notes"].join(",")];
+  listens.forEach(({ ep: e, date, approx, nth }) => rows.push([e.showTitle, e.title, (e.date || "").slice(0, 10), date, approx ? "yes" : "", nth, e.duration ? Math.round(e.duration / 60) : "", e.fav ? "yes" : "", e.notes].map(csvCell).join(",")));
   return rows.join("\n");
 }
 const xmlEsc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -243,7 +286,7 @@ function EpisodeRow({ ep, stored, onOpen, actions, sub }) {
         <div style={{ fontSize: 15, fontWeight: 600, lineHeight: 1.25, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{ep.title}</div>
         <div style={{ fontSize: 12, color: C.dim, marginTop: 2 }}>
           {sub || [ep.date && fmtDate(ep.date), left ? `${fmtDur(left)} left` : fmtDur(ep.duration)].filter(Boolean).join(" · ")}
-          {s.listenedAt && <span style={{ color: C.accent }}> · ✓ listened</span>}
+          {s.listenedAt && <span style={{ color: C.accent }}> · ✓ {listensOf(s).length > 1 ? `listened ${listensOf(s).length}×` : "listened"}</span>}
           {s.fav && <span style={{ color: C.heart }}> ♥</span>}
         </div>
         {left && <div style={{ height: 3, background: C.card2, borderRadius: 2, marginTop: 5, overflow: "hidden" }}><div style={{ width: `${(done / ep.duration) * 100}%`, height: "100%", background: C.accent }} /></div>}
@@ -402,26 +445,29 @@ function ArtFill({ item }) {
   );
 }
 
-function ListenedView({ eps, openEp }) {
+function ListenedView({ listens, openEp }) {
   const [favOnly, setFavOnly] = useState(false);
-  if (!eps.length) return <Empty icon="✓" text="Nothing listened yet" sub="Episodes you finish in Pocket Casts land here after a sync. You can also log listens with +." />;
-  const list = favOnly ? eps.filter((e) => e.fav) : eps;
+  if (!listens.length) return <Empty icon="✓" text="Nothing listened yet" sub="Episodes you finish in Pocket Casts land here after a sync. You can also log listens with +." />;
+  const list = favOnly ? listens.filter((l) => l.ep.fav) : listens;
   const groups = {};
-  list.forEach((e) => { const k = (e.listenedAt || "").slice(0, 7) || "Undated"; (groups[k] = groups[k] || []).push(e); });
+  list.forEach((l) => { const k = (l.date || "").slice(0, 7) || "Undated"; (groups[k] = groups[k] || []).push(l); });
   return (
     <>
       <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 4 }}>
         <button onClick={() => setFavOnly(!favOnly)} style={{ ...ghost, color: favOnly ? C.heart : C.dim }}>♥ Favorites only</button>
       </div>
       {Object.keys(groups).sort((a, b) => b.localeCompare(a)).map((k) => {
-        const mins = groups[k].reduce((a, e) => a + (e.duration || 0), 0);
+        const secs = groups[k].reduce((a, l) => a + (l.ep.duration || 0), 0);
         return (
           <div key={k} style={{ marginBottom: 16 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", margin: "4px 0 8px" }}>
               <div style={{ fontWeight: 700, fontSize: 17 }}>{k === "Undated" ? k : `${MONTHS_LONG[+k.slice(5) - 1]} ${k.slice(0, 4)}`}</div>
-              <div style={{ fontSize: 13, color: C.dim }}>{groups[k].length} ep{groups[k].length === 1 ? "" : "s"}{mins ? ` · ${fmtDur(mins)}` : ""}</div>
+              <div style={{ fontSize: 13, color: C.dim }}>{groups[k].length} listen{groups[k].length === 1 ? "" : "s"}{secs ? ` · ${fmtDur(secs)}` : ""}</div>
             </div>
-            {groups[k].map((e) => <EpisodeRow key={e.id} ep={e} stored={{ fav: e.fav }} onOpen={() => openEp(e)} sub={[(e.approx ? "≈ " : "") + fmtDate(e.listenedAt), fmtDur(e.duration)].filter(Boolean).join(" · ")} />)}
+            {groups[k].map((l) => (
+              <EpisodeRow key={l.ep.id + l.nth} ep={l.ep} stored={{ fav: l.ep.fav }} onOpen={() => openEp(l.ep)}
+                sub={<>{(l.approx ? "≈ " : "") + fmtDate(l.date)}{l.ep.duration ? ` · ${fmtDur(l.ep.duration)}` : ""}{l.nth > 1 && <span style={{ color: C.accent2 }}> · 🔁 {ordinal(l.nth)} listen</span>}</>} />
+            ))}
           </div>
         );
       })}
@@ -433,16 +479,17 @@ function StatsView({ shows, episodes, settings, setSettings, onImportOPML, onRes
   const year = new Date().getFullYear();
   const [y, setY] = useState(year);
   const fileRef = useRef(null);
-  const listened = Object.values(episodes).filter((e) => e.listenedAt);
-  const years = [...new Set([year, ...listened.map((e) => +e.listenedAt.slice(0, 4))])].sort((a, b) => b - a);
-  const inYear = listened.filter((e) => e.listenedAt.startsWith(String(y)));
+  const listens = flatListens(episodes).sort((a, b) => b.date.localeCompare(a.date));
+  const years = [...new Set([year, ...listens.map((l) => +l.date.slice(0, 4))])].sort((a, b) => b - a);
+  const inYear = listens.filter((l) => l.date.startsWith(String(y))).map((l) => ({ ...l.ep, nth: l.nth, listenDate: l.date }));
+  const relistenCount = inYear.filter((e) => e.nth > 1).length;
   const secs = inYear.reduce((a, e) => a + (e.duration || 0), 0);
   const hours = secs / 3600;
-  const months = Array(12).fill(0); inYear.forEach((e) => (months[+e.listenedAt.slice(5, 7) - 1] += (e.duration || 0) / 3600));
+  const months = Array(12).fill(0); inYear.forEach((e) => (months[+e.listenDate.slice(5, 7) - 1] += (e.duration || 0) / 3600));
   const maxM = Math.max(0.1, ...months);
   const byShow = {}; inYear.forEach((e) => { const k = e.showTitle || "Other"; byShow[k] = byShow[k] || { n: 0, s: 0, art: e }; byShow[k].n++; byShow[k].s += e.duration || 0; });
   const top = Object.entries(byShow).sort((a, b) => b[1].s - a[1].s || b[1].n - a[1].n).slice(0, 5);
-  const favs = inYear.filter((e) => e.fav).length;
+  const favs = new Set(inYear.filter((e) => e.fav).map((e) => e.id)).size;
   const goal = settings.goals?.[y] || 0;
 
   const tile = (n, l) => (
@@ -496,7 +543,7 @@ function StatsView({ shows, episodes, settings, setSettings, onImportOPML, onRes
       </div>
 
       <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
-        {tile(inYear.length, "episodes")}
+        {tile(inYear.length, relistenCount ? `listens · ${relistenCount} 🔁` : "listens")}
         {tile(hours >= 10 ? Math.round(hours) : hours.toFixed(1), "hours")}
         {tile(favs, "favorites")}
       </div>
@@ -540,7 +587,7 @@ function StatsView({ shows, episodes, settings, setSettings, onImportOPML, onRes
       <div style={{ background: C.card, borderRadius: 16, padding: 16, marginBottom: 12 }}>
         <div style={{ fontSize: 13, color: C.dim, marginBottom: 10 }}>Your data (stored only on this phone)</div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          <button style={btn(C.card2, C.text)} onClick={() => download(`earshot-listened-${today()}.csv`, listenedCSV(listened.sort((a, b) => b.listenedAt.localeCompare(a.listenedAt))), "text/csv")}>Export listened</button>
+          <button style={btn(C.card2, C.text)} onClick={() => download(`earshot-listened-${today()}.csv`, listenedCSV(listens), "text/csv")}>Export listened</button>
           <button style={btn(C.card2, C.text)} onClick={() => download(`earshot-subscriptions.opml`, toOPML(shows.filter((s) => s.status === "following")), "text/xml")}>Export shows</button>
           <button style={btn(C.card2, C.text)} onClick={() => download(`earshot-backup-${today()}.json`, JSON.stringify({ shows, episodes, settings }), "application/json")}>Backup</button>
           <button style={btn(C.card2, C.text)} disabled={importing} onClick={() => fileRef.current.click()}>{importing || "Import…"}</button>
@@ -588,7 +635,7 @@ function AddSheet({ onClose, shows, onAddShow, openShow, onLogManual }) {
       <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
         <button disabled={!m.title.trim()} style={{ ...btn(), opacity: m.title.trim() ? 1 : 0.4 }} onClick={() => {
           const show = shows.find((s) => s.title.toLowerCase() === m.show.trim().toLowerCase());
-          onLogManual({ id: uid("e"), showId: show?.id || null, showTitle: show?.title || m.show.trim(), artwork: show?.artwork || null, title: m.title.trim(), duration: (parseInt(m.minutes, 10) || 0) * 60 || null, listenedAt: m.date || today(), date: null, audioUrl: null, description: "" });
+          onLogManual({ id: uid("e"), showId: show?.id || null, showTitle: show?.title || m.show.trim(), artwork: show?.artwork || null, title: m.title.trim(), duration: (parseInt(m.minutes, 10) || 0) * 60 || null, listenDate: m.date || today(), date: null, audioUrl: null, description: "" });
           onClose();
         }}>Log it</button>
         <button style={ghost} onClick={() => setManual(false)}>Back</button>
@@ -698,7 +745,7 @@ function ShowSheet({ show, saved, episodes, relay, onClose, onSaveShow, onRemove
   );
 }
 
-function EpisodeSheet({ ep, stored, onClose, onSave, onDelete, markListened }) {
+function EpisodeSheet({ ep, stored, onClose, onSave, onDelete, markListened, setListens }) {
   const st = stored || {};
   const [notes, setNotes] = useState(st.notes || "");
   const [more, setMore] = useState(false);
@@ -719,15 +766,25 @@ function EpisodeSheet({ ep, stored, onClose, onSave, onDelete, markListened }) {
         {ep.pcUuid && <a href={pcEpisodeLink(ep.pcUuid)} target="_blank" rel="noopener" style={{ ...btn(C.pc, "#fff"), textDecoration: "none" }}>▶ Open in Pocket Casts</a>}
         {!st.listenedAt
           ? <button style={btn(C.card2, C.text)} onClick={() => markListened(ep)}>Mark listened</button>
-          : <button style={btn(C.card2, C.dim)} onClick={() => onSave(ep, { listenedAt: null, approx: false, unlistened: true })}>Mark unlistened</button>}
+          : <button style={btn(C.card2, C.text)} onClick={() => markListened(ep)}>🔁 Listened again</button>}
         <button style={{ ...btn(C.card2, st.fav ? C.heart : C.dim), fontSize: 17 }} onClick={() => onSave(ep, { fav: !st.fav })} aria-label="Favorite">{st.fav ? "♥" : "♡"}</button>
       </div>
 
-      {st.listenedAt && <>
-        <span style={label}>Listened on{st.approx ? " (estimated)" : ""}</span>
-        <input type="date" style={{ ...input, width: 180 }} value={st.listenedAt} onChange={(e) => onSave(ep, { listenedAt: e.target.value || today(), approx: false })} />
-        {st.approx && <div style={{ fontSize: 12, color: C.dim, marginTop: 6 }}>Pocket Casts doesn't share when you listened, so your first sync guessed the release date. Fix it here if you remember.</div>}
-      </>}
+      {st.listenedAt && (() => {
+        const L = listensOf(st);
+        const change = (i, fields) => setListens(ep, L.map((l, j) => (j === i ? { ...l, ...fields } : l)));
+        return <>
+          <span style={label}>{L.length > 1 ? `Listened ${L.length} times` : "Listened on"}</span>
+          {L.map((l, i) => (
+            <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+              <input type="date" style={{ ...input, width: 170, padding: "8px 10px", fontSize: 15 }} value={l.date} onChange={(e) => e.target.value && change(i, { date: e.target.value, approx: false })} />
+              <span style={{ fontSize: 12, color: C.dim, flex: 1 }}>{l.approx ? "estimated" : l.src === "replay" ? "relisten found by sync" : ""}</span>
+              <button style={{ ...ghost, padding: "4px 8px" }} aria-label="Remove this listen" onClick={() => setListens(ep, L.filter((_, j) => j !== i))}>✕</button>
+            </div>
+          ))}
+          {L.some((l) => l.approx) && <div style={{ fontSize: 12, color: C.dim, marginTop: 2 }}>Pocket Casts doesn't share when you listened, so your first sync guessed the release date. Fix it here if you remember.</div>}
+        </>;
+      })()}
       <span style={label}>Notes</span>
       <textarea style={{ ...input, minHeight: 80, resize: "vertical", fontSize: 15 }} value={notes} placeholder="Takeaways, a quote, something to look up…" onChange={(e) => setNotes(e.target.value)} />
 
@@ -755,7 +812,7 @@ const LISTS_KEY = "earshot:pc-lists-v1";
 
 function App() {
   const [shows, setShows] = useState(() => load(SHOWS_KEY, []));
-  const [episodes, setEpisodes] = useState(() => load(EPS_KEY, {}));
+  const [episodes, setEpisodes] = useState(() => migrateEpisodes(load(EPS_KEY, {})));
   const [settings, setSettings] = useState(() => load(SETTINGS_KEY, { goals: {}, pc: {}, relay: "" }));
   const [lists, setLists] = useState(() => load(LISTS_KEY, { upNext: [], inProgress: [] }));
   const [tab, setTab] = useState("upnext");
@@ -782,7 +839,18 @@ function App() {
   const meta = (ep) => ({ id: ep.id, pcUuid: ep.pcUuid || null, showId: ep.showId || null, showTitle: ep.showTitle || "", artwork: ep.artwork || null, title: ep.title, date: ep.date || null, duration: ep.duration || null, description: (ep.description || "").slice(0, 2000) });
   const upsert = (ep, fields) => setEpisodes((all) => ({ ...all, [ep.id]: { ...meta(ep), ...(all[ep.id] || {}), ...fields } }));
   const forget = (id) => setEpisodes((all) => { const n = { ...all }; delete n[id]; return n; });
-  const markListened = (ep) => { upsert(ep, { listenedAt: today(), approx: false, unlistened: false }); setToast("Marked listened ✓"); };
+  const setListens = (ep, listens) => setEpisodes((all) => {
+    const cur = { ...meta(ep), ...(all[ep.id] || {}) };
+    return { ...all, [ep.id]: { ...withListens(cur, listens), unlistened: listens.length === 0 } };
+  });
+  const addListen = (ep, date = today()) => setEpisodes((all) => {
+    const cur = { ...meta(ep), ...(all[ep.id] || {}) };
+    return { ...all, [ep.id]: { ...withListens(cur, [...listensOf(cur), { date, src: "manual", ts: Date.now() }]), unlistened: false } };
+  });
+  const markListened = (ep) => {
+    const again = listensOf(ref.current.episodes[ep.id] || {}).length > 0;
+    addListen(ep); setToast(again ? "Relisten logged 🔁" : "Marked listened ✓");
+  };
 
   // ---- shows ----
   const addShow = (r, status) => {
@@ -801,10 +869,11 @@ function App() {
     try {
       const snap = await pcFetchAll(relayOverride ?? st.relay, token);
       const cur = ref.current;
-      const res = mergeSync({ shows: cur.shows, episodes: cur.episodes, first: !st.pc?.lastSync, ...snap });
+      const res = mergeSync({ shows: cur.shows, episodes: cur.episodes, first: !st.pc?.lastSync, lastSync: st.pc?.lastSync || 0, ...snap });
       setShows(res.shows); setEpisodes(res.episodes); setLists({ upNext: res.upNext, inProgress: res.inProgress });
       setSettings((s) => ({ ...s, pc: { ...s.pc, lastSync: Date.now() } }));
-      if (!silent || res.added) setToast(res.added ? `Synced · ${res.added} new listen${res.added === 1 ? "" : "s"}` : "Synced · nothing new");
+            const bits = [res.added && `${res.added} new listen${res.added === 1 ? "" : "s"}`, res.relistens && `${res.relistens} relisten${res.relistens === 1 ? "" : "s"} 🔁`].filter(Boolean);
+      if (!silent || bits.length) setToast(bits.length ? `Synced · ${bits.join(", ")}` : "Synced · nothing new");
     } catch (e) {
       if (e.auth) { setSettings((s) => ({ ...s, pc: { ...s.pc, token: null } })); setToast("Pocket Casts signed you out — reconnect"); }
       setSyncError(e);
@@ -823,7 +892,7 @@ function App() {
     return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
 
-  const listened = useMemo(() => Object.values(episodes).filter((e) => e.listenedAt).sort((a, b) => b.listenedAt.localeCompare(a.listenedAt)), [episodes]);
+  const listens = useMemo(() => flatListens(episodes).sort((a, b) => b.date.localeCompare(a.date) || (b.ts || 0) - (a.ts || 0)), [episodes]);
 
   // ---- OPML import (for shows not in Pocket Casts, or other apps) ----
   const importOPML = async (feeds) => {
@@ -844,7 +913,7 @@ function App() {
   };
 
   const yr = String(new Date().getFullYear());
-  const hrs = listened.filter((e) => e.listenedAt.startsWith(yr)).reduce((a, e) => a + (e.duration || 0), 0) / 3600;
+  const hrs = listens.filter((l) => l.date.startsWith(yr)).reduce((a, l) => a + (l.ep.duration || 0), 0) / 3600;
   const syncLine = <SyncLine pc={pc} syncing={syncing} onSync={() => sync(false)} syncError={syncError} onOpenPc={() => setPcOpen(true)} />;
   const upCount = (lists.inProgress || []).length + (lists.upNext || []).filter((e) => !(lists.inProgress || []).some((p) => p.id === e.id)).length;
 
@@ -860,10 +929,10 @@ function App() {
       <main style={{ padding: "6px 16px calc(110px + env(safe-area-inset-bottom))", maxWidth: 560, margin: "0 auto" }}>
         {tab === "upnext" && <UpNextView pc={pc} lists={lists} episodes={episodes} openEp={setOpenEpisode} onOpenPc={() => setPcOpen(true)} syncLine={syncLine} />}
         {tab === "shows" && <>{syncLine}<ShowsView shows={shows} newCount={{}} openShow={setOpenShow} /></>}
-        {tab === "listened" && <>{syncLine}<ListenedView eps={listened} openEp={setOpenEpisode} /></>}
+        {tab === "listened" && <>{syncLine}<ListenedView listens={listens} openEp={setOpenEpisode} /></>}
         {tab === "stats" && <StatsView shows={shows} episodes={episodes} settings={settings} setSettings={setSettings} onImportOPML={importOPML} importing={importing}
           pc={pc} onOpenPc={() => setPcOpen(true)}
-          onRestore={(d) => { setShows(d.shows); setEpisodes(d.episodes); if (d.settings) setSettings({ ...d.settings, pc: settings.pc }); setToast("Backup restored"); }} />}
+          onRestore={(d) => { setShows(d.shows); setEpisodes(migrateEpisodes(d.episodes)); if (d.settings) setSettings({ ...d.settings, pc: settings.pc }); setToast("Backup restored"); }} />}
       </main>
 
       {tab !== "stats" && (
@@ -887,11 +956,11 @@ function App() {
       </nav>
 
       {adding && <AddSheet onClose={() => setAdding(false)} shows={shows} onAddShow={addShow} openShow={(s) => setOpenShow(s)}
-        onLogManual={(ep) => { upsert(ep, { listenedAt: ep.listenedAt }); setToast("Logged ✓"); }} />}
+        onLogManual={(ep) => { addListen(ep, ep.listenDate); setToast("Logged ✓"); }} />}
       {openShow && <ShowSheet key={openShow.id} show={openShow} saved={shows.find((s) => s.id === openShow.id)} episodes={episodes} relay={settings.relay}
         onClose={() => setOpenShow(null)} onSaveShow={saveShow} onRemoveShow={removeShow} onAddShow={addShow} markListened={markListened} openEp={setOpenEpisode} />}
       {openEpisode && <EpisodeSheet key={openEpisode.id} ep={{ ...openEpisode, ...(episodes[openEpisode.id] || {}) }} stored={episodes[openEpisode.id]}
-        onClose={() => setOpenEpisode(null)} onSave={upsert} onDelete={forget} markListened={markListened} />}
+        onClose={() => setOpenEpisode(null)} onSave={upsert} onDelete={forget} markListened={markListened} setListens={setListens} />}
       {pcOpen && <PcSheet pc={pc} relay={settings.relay} onClose={() => setPcOpen(false)} onConnect={connect} syncing={syncing} syncError={syncError}
         onSync={() => sync(false)} onRelay={(r) => setSettings((s) => ({ ...s, relay: r }))}
         onDisconnect={() => { setSettings((s) => ({ ...s, pc: { email: s.pc?.email } })); setLists({ upNext: [], inProgress: [] }); setSyncError(null); }} />}
